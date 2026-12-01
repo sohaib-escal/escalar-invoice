@@ -1,8 +1,8 @@
 /*
- * Remplissage automatique des coordonnées client depuis une image
+ * Remplissage automatique des coordonnées client depuis une image ou un PDF
  * (carte de visite, en-tête, bon de commande, attestation ICE, capture d'écran…)
- * via l'API Google Gemini, appelée directement depuis le navigateur avec la clé API de l'utilisateur.
- * L'image est envoyée à Google uniquement lorsque l'utilisateur la colle ou la dépose.
+ * via l'API Google Gemini, appelée directement depuis le navigateur avec la clé API configurée.
+ * Le fichier est envoyé à Google uniquement lorsque l'utilisateur le colle, le dépose ou le sélectionne.
  */
 (function (App) {
   'use strict';
@@ -11,7 +11,7 @@
   var DEFAULT_MODEL = 'gemini-2.5-flash';
 
   var PROMPT = [
-    'Tu lis un document professionnel marocain (carte de visite, en-tête, bon de commande, attestation, signature e-mail, capture d’écran…).',
+    'Tu lis un document professionnel marocain (carte de visite, en-tête, bon de commande, attestation ICE, facture, signature e-mail, capture d’écran, PDF…).',
     'Extrais les coordonnées de la SOCIÉTÉ CLIENTE à qui l’on va adresser un devis ou une facture.',
     'Ignore totalement ESCALAR MEDIA et NFC Maroc : c’est l’émetteur, jamais le client.',
     'Règles : recopie exactement ce qui est écrit, sans rien inventer ; laisse une chaîne vide si une information est absente ou illisible.',
@@ -52,10 +52,34 @@
     return !!config().key;
   }
 
-  /** Image -> JPEG base64 (côté le plus long ≤ 1600 px) pour un envoi rapide. */
-  function prepareImage(file) {
+  function isPdfFile(file) {
+    return !!(file && (file.type === 'application/pdf' || /\.pdf$/i.test(file.name || '')));
+  }
+
+  function isImageFile(file) {
+    if (!file) return false;
+    if (/^image\//.test(file.type)) return true;
+    return !file.type && /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name || '');
+  }
+
+  /** Prépare une image (JPEG ≤ 1600 px) ou un PDF (base64 ≤ 10 Mo) pour Gemini. */
+  function prepareFile(file) {
+    if (isPdfFile(file)) {
+      return new Promise(function (resolve, reject) {
+        if (file.size > 10 * 1024 * 1024) return reject(ExtractError('PDF trop lourd (10 Mo maximum).', 'input'));
+        var reader = new FileReader();
+        reader.onerror = function () { reject(ExtractError('Lecture du PDF impossible.', 'input')); };
+        reader.onload = function () {
+          var res = String(reader.result || '');
+          var idx = res.indexOf(',');
+          if (idx === -1) return reject(ExtractError('PDF illisible.', 'input'));
+          resolve({ base64: res.slice(idx + 1), mimeType: 'application/pdf', preview: null, isPdf: true, fileName: file.name || 'document.pdf' });
+        };
+        reader.readAsDataURL(file);
+      });
+    }
     return new Promise(function (resolve, reject) {
-      if (!file || !/^image\//.test(file.type)) return reject(ExtractError('Ce fichier n’est pas une image.', 'input'));
+      if (!isImageFile(file)) return reject(ExtractError('Format non pris en charge. Utilisez une image (PNG, JPG, WebP) ou un fichier PDF.', 'input'));
       if (file.size > 20 * 1024 * 1024) return reject(ExtractError('Image trop lourde (20 Mo maximum).', 'input'));
       var url = URL.createObjectURL(file);
       var img = new Image();
@@ -71,7 +95,7 @@
         ctx.drawImage(img, 0, 0, c.width, c.height);
         URL.revokeObjectURL(url);
         var dataUrl = c.toDataURL('image/jpeg', 0.88);
-        resolve({ base64: dataUrl.split(',')[1], preview: dataUrl });
+        resolve({ base64: dataUrl.split(',')[1], mimeType: 'image/jpeg', preview: dataUrl, isPdf: false });
       };
       img.src = url;
     });
@@ -89,6 +113,7 @@
         var msg = err.message || res.statusText;
         var reason = JSON.stringify(err.details || '');
         if (res.status === 400 && /API_KEY_INVALID|API key not valid/i.test(msg + reason)) throw ExtractError('Clé API Google invalide. Vérifiez-la dans Paramètres.', 'key');
+        if (res.status === 400) throw ExtractError(msg || 'Requête invalide.', 'bad_request');
         if (res.status === 403) throw ExtractError('Accès refusé par Google : ' + msg + ' (API « Generative Language » activée ? restrictions de la clé ?)', 'forbidden');
         if (res.status === 404) throw ExtractError('Modèle introuvable : ' + msg, 'model');
         if (res.status === 429) throw ExtractError('Quota de l’API Google atteint. Réessayez dans un instant.', 'quota');
@@ -102,7 +127,7 @@
     return request('/models?pageSize=200', key || config().key).then(function (body) {
       var models = (body.models || []).filter(function (m) {
         return (m.supportedGenerationMethods || []).indexOf('generateContent') !== -1 &&
-          /gemini/i.test(m.name) && !/(tts|image|live|audio|embedding|thinking|exp)/i.test(m.name);
+          /gemini/i.test(m.name) && !/(tts|image|live|audio|embedding|thinking|aqa|robotics|computer-use|exp)/i.test(m.name);
       }).map(function (m) { return m.name.replace(/^models\//, ''); });
       function score(n) {
         var v = parseFloat((/gemini-(\d+(?:\.\d+)?)/.exec(n) || [0, 0])[1]);
@@ -112,22 +137,52 @@
     });
   }
 
-  function generate(model, key, base64) {
+  /** Extrait un objet JSON propre depuis la réponse Gemini (en ignorant les parties « thought » et balises Markdown). */
+  function parseJsonResponse(body) {
+    var cand = body && body.candidates && body.candidates[0];
+    var parts = (cand && cand.content && cand.content.parts) || [];
+    var answerParts = parts.filter(function (p) { return !p.thought && typeof p.text === 'string' && p.text.trim(); });
+    var rawParts = answerParts.length ? answerParts : parts;
+    var text = rawParts.map(function (p) { return p.text || ''; }).join('').trim();
+    if (!text) {
+      var why = (body && body.promptFeedback && body.promptFeedback.blockReason) || (cand && cand.finishReason) || 'réponse vide';
+      throw ExtractError('Google n’a pas pu analyser le document (' + why + ').', 'empty');
+    }
+    text = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    try {
+      return JSON.parse(text);
+    } catch (e) {
+      var m = /\{[\s\S]*\}/.exec(text);
+      if (m) {
+        try { return JSON.parse(m[0]); } catch (e2) { /* fallthrough */ }
+      }
+      throw ExtractError('Réponse de Google illisible.', 'api');
+    }
+  }
+
+  function callGenerate(model, key, media, useSchema) {
+    var genCfg = useSchema
+      ? { temperature: 0, responseMimeType: 'application/json', responseSchema: SCHEMA }
+      : { temperature: 0, responseMimeType: 'application/json' };
+    var promptText = useSchema
+      ? PROMPT
+      : PROMPT + '\nRéponds uniquement en JSON valide avec les clés : name, contact, address, phone, email, ice, if_number, rc.';
     return request('/models/' + encodeURIComponent(model) + ':generateContent', key, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: PROMPT }, { inline_data: { mime_type: 'image/jpeg', data: base64 } }] }],
-        generationConfig: { temperature: 0, responseMimeType: 'application/json', responseSchema: SCHEMA }
+        contents: [{ role: 'user', parts: [{ text: promptText }, { inline_data: { mime_type: media.mimeType, data: media.base64 } }] }],
+        generationConfig: genCfg
       })
-    }).then(function (body) {
-      var cand = body.candidates && body.candidates[0];
-      var text = cand && cand.content && cand.content.parts && cand.content.parts.map(function (p) { return p.text || ''; }).join('');
-      if (!text) {
-        var why = (body.promptFeedback && body.promptFeedback.blockReason) || (cand && cand.finishReason) || 'réponse vide';
-        throw ExtractError('Google n’a pas pu analyser l’image (' + why + ').', 'empty');
+    }).then(parseJsonResponse);
+  }
+
+  function generate(model, key, media) {
+    return callGenerate(model, key, media, true).catch(function (err) {
+      if (err && err.code === 'bad_request') {
+        return callGenerate(model, key, media, false);
       }
-      try { return JSON.parse(text); } catch (e) { throw ExtractError('Réponse de Google illisible.', 'api'); }
+      throw err;
     });
   }
 
@@ -138,6 +193,7 @@
     var ids = [];
     if (ice) ids.push('ICE : ' + ice);
     if (clean(r.if_number)) ids.push('IF : ' + clean(r.if_number));
+    if (clean(r.rc)) ids.push('RC : ' + clean(r.rc));
     var address = clean(r.address).split(/\\n|\n/).map(function (l) { return l.trim(); }).filter(Boolean).join('\n');
     return {
       name: clean(r.name),
@@ -150,14 +206,14 @@
   }
 
   /**
-   * Analyse une image et renvoie { fields, preview, model }.
+   * Analyse une image ou un PDF et renvoie { fields, preview, isPdf, fileName, model }.
    * Si le modèle configuré n'existe plus, choisit automatiquement le meilleur modèle disponible.
    */
   function extractClient(file) {
     var cfg = config();
-    if (!cfg.key) return Promise.reject(ExtractError('Ajoutez votre clé API Google (Gemini) dans Paramètres pour remplir automatiquement depuis une image.', 'config'));
-    return prepareImage(file).then(function (img) {
-      return generate(cfg.model, cfg.key, img.base64).then(function (r) {
+    if (!cfg.key) return Promise.reject(ExtractError('Ajoutez votre clé API Google (Gemini) dans Paramètres pour remplir automatiquement depuis une image ou un PDF.', 'config'));
+    return prepareFile(file).then(function (media) {
+      return generate(cfg.model, cfg.key, media).then(function (r) {
         return { result: r, model: cfg.model };
       }, function (err) {
         if (err.code !== 'model') throw err;
@@ -165,11 +221,19 @@
           if (!models.length) throw err;
           var s = App.store.getSettings();
           s.gemini.model = models[0];
-          App.store.saveSettings(s);
-          return generate(models[0], cfg.key, img.base64).then(function (r) { return { result: r, model: models[0] }; });
+          if (App.auth && App.auth.isAdmin && App.auth.isAdmin()) {
+            App.store.saveSettings(s).catch(function () {});
+          }
+          return generate(models[0], cfg.key, media).then(function (r) { return { result: r, model: models[0] }; });
         });
       }).then(function (out) {
-        return { fields: toClientFields(out.result), preview: img.preview, model: out.model };
+        return {
+          fields: toClientFields(out.result),
+          preview: media.preview,
+          isPdf: media.isPdf,
+          fileName: media.fileName || '',
+          model: out.model
+        };
       });
     });
   }
@@ -179,6 +243,7 @@
     isConfigured: isConfigured,
     listModels: listModels,
     extractClient: extractClient,
+    parseJsonResponse: parseJsonResponse,
     toClientFields: toClientFields
   };
-})(window.App = window.App || {});
+})(typeof window !== 'undefined' ? (window.App = window.App || {}) : (typeof global !== 'undefined' ? (global.window = global.window || {}, global.window.App = global.window.App || {}) : {}));

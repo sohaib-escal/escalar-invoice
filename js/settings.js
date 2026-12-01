@@ -23,7 +23,16 @@
     ['city', 'Ville (« Fait à … »)']
   ];
 
-  function render(view) {
+  function render(view, opts) {
+    opts = opts || {};
+    if (!opts.skipSync && App.auth && App.auth.isAuthenticated()) {
+      Promise.all([
+        App.store.fetchSettings ? App.store.fetchSettings() : Promise.resolve(),
+        App.store.fetchCounters ? App.store.fetchCounters() : Promise.resolve()
+      ]).then(function () {
+        if (document.body.contains(view) && location.hash === '#/parametres' && !dirty) render(view, { skipSync: true });
+      }).catch(function () {});
+    }
     var s = App.store.getSettings();
     var today = util.todayISO();
     var monthLabel = new Date().toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' });
@@ -31,7 +40,11 @@
     var driveOk = App.drive.originSupported();
     var origin = driveOk ? location.origin : 'http://localhost:8080';
 
-    view.innerHTML =
+    view.innerHTML = '';
+    var root = document.createElement('div');
+    view.appendChild(root);
+
+    root.innerHTML =
       '<div class="page-head"><h1>Paramètres</h1><div class="btn-row"><span class="muted small" id="set-state"></span>' +
       '<button class="btn primary" id="save-settings">Enregistrer les paramètres</button></div></div>' +
       '<div class="settings">' +
@@ -90,17 +103,17 @@
       '<span class="field-msg muted" id="next-devis-preview"></span></label>' +
       '<label class="f">Prochaine facture de ' + monthLabel + '<input type="number" min="1" id="next-facture" value="' + (App.numbering.lastUsed('facture', today) + 1) + '">' +
       '<span class="field-msg muted" id="next-facture-preview"></span></label>' +
-      '</div><p class="muted small">Les compteurs sont propres à ce navigateur : ils ne sont pas synchronisés entre appareils.</p></div></div>' +
+      '</div><p class="muted small">Les compteurs sont synchronisés de manière atomique avec la base de données PostgreSQL.</p></div></div>' +
 
       '<div class="card" style="margin-top:20px"><div class="section"><h2>Remplissage automatique (Google Gemini)</h2>' +
-      '<p class="small" style="margin-top:0">Collez une image (carte de visite, en-tête, bon de commande, attestation ICE…) dans l\u2019éditeur : les coordonnées du client sont lues par Google Gemini et remplies automatiquement.</p>' +
+      '<p class="small" style="margin-top:0">Collez ou déposez une image ou un PDF (carte de visite, en-tête, bon de commande, attestation ICE…) dans l\u2019éditeur : les coordonnées du client sont lues par Google Gemini et remplies automatiquement.</p>' +
       '<div class="grid g2">' +
       '<label class="f span2">Clé API Google (Gemini)<input type="password" autocomplete="off" spellcheck="false" data-gm="apiKey" value="' + esc(s.gemini.apiKey) + '" placeholder="AIza…"></label>' +
       '<label class="f">Modèle<input type="text" list="gm-models" data-gm="model" value="' + esc(s.gemini.model) + '"></label>' +
       '<div style="display:flex;align-items:flex-end"><button class="btn sm" id="gm-test">Tester la clé</button></div>' +
       '</div><datalist id="gm-models"></datalist>' +
       '<p class="muted small">Créez une clé gratuite sur <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>. ' +
-      'La clé est enregistrée dans ce navigateur uniquement (elle figure aussi dans l\u2019export de sauvegarde). Seules les images que vous collez sont envoyées à Google.</p>' +
+      'Une fois enregistrée par le Super Admin, la clé est synchronisée dans la base de données pour les membres autorisés. Seuls les fichiers que vous analysez sont envoyés à Google.</p>' +
       '</div></div>' +
 
       '<div class="card" style="margin-top:20px"><div class="section"><h2>Google Drive</h2>' +
@@ -146,7 +159,7 @@
         el.textContent = number ? '→ ' + number + (used ? ' (déjà utilisé : le suivant libre sera proposé)' : '') : '';
       });
     }
-    view.addEventListener('input', function (e) { if (e.target.id === 'next-devis' || e.target.id === 'next-facture' || e.target.dataset.n) updateNextPreview(); });
+    root.addEventListener('input', function (e) { if (e.target.id === 'next-devis' || e.target.id === 'next-facture' || e.target.dataset.n) updateNextPreview(); });
     updateNextPreview();
 
     var currentDesignations = s.designations ? util.clone(s.designations) : App.store.defaultDesignations();
@@ -212,8 +225,8 @@
     var pending = { logo: s.logo, stamp: s.stampImage };
     var imgTarget = null;
     var dirty = false;
-    function markDirty() { dirty = true; ui.$('#set-state', view).textContent = 'Modifications non enregistrées'; }
-    view.addEventListener('input', function (e) { if (e.target.matches('input, textarea, select')) markDirty(); });
+    function markDirty() { dirty = true; ui.$('#set-state', root).textContent = 'Modifications non enregistrées'; }
+    root.addEventListener('input', function (e) { if (e.target.matches('input, textarea, select')) markDirty(); });
 
     function collect() {
       var next = App.store.getSettings();
@@ -232,7 +245,7 @@
       return next;
     }
 
-    function saveAll() {
+    async function saveAll() {
       var next = collect();
       if (!next.company.legalName) { ui.toast('La raison sociale est obligatoire.', 'err'); return false; }
       if (!/^[A-Z]{1,4}$/.test(next.numbering.devisPrefix) || !/^[A-Z]{1,4}$/.test(next.numbering.facturePrefix)) {
@@ -245,15 +258,27 @@
       });
       if (lowered.length && !window.confirm('Vous abaissez le prochain numéro (' + lowered.join(', ') + ').\n' +
         'Des numéros déjà attribués puis supprimés pourraient être réutilisés. Continuer ?')) return false;
+
+      var saveBtn = ui.$('#save-settings', view);
+      if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Enregistrement…'; }
       try {
-        App.store.saveSettings(next);
-        ['devis', 'facture'].forEach(function (t) {
+        await App.store.saveSettings(next);
+        for (var ti = 0; ti < 2; ti++) {
+          var t = ti === 0 ? 'devis' : 'facture';
           var v = parseInt(ui.$('#next-' + t, view).value, 10);
-          if (v >= 1 && v !== App.numbering.lastUsed(t, today) + 1) App.numbering.setNext(t, today, v);
-        });
-      } catch (e) { ui.toast(e.message, 'err'); return false; }
+          if (v >= 1 && v !== App.numbering.lastUsed(t, today) + 1) {
+            if (App.numbering.setNextAsync) await App.numbering.setNextAsync(t, today, v);
+            else App.numbering.setNext(t, today, v);
+          }
+        }
+      } catch (e) {
+        ui.toast(e.message, 'err');
+        return false;
+      } finally {
+        if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = 'Enregistrer les paramètres'; }
+      }
       dirty = false;
-      ui.toast('Paramètres enregistrés.', 'ok');
+      ui.toast('Paramètres enregistrés et synchronisés.', 'ok');
       return true;
     }
 
@@ -267,9 +292,11 @@
       });
     }
 
-    ui.$('#save-settings', view).addEventListener('click', function () { if (saveAll()) render(view); });
+    ui.$('#save-settings', root).addEventListener('click', async function () {
+      if (await saveAll()) render(view, { skipSync: true });
+    });
 
-    view.addEventListener('click', function (e) {
+    root.addEventListener('click', function (e) {
       var b = e.target.closest('button');
       if (!b) return;
       if (b.id === 'btn-add-des') {
@@ -345,9 +372,9 @@
       if (b.dataset.imgClear) { pending[b.dataset.imgClear] = ''; applyImages(); }
     });
 
-    function applyImages() {
+    async function applyImages() {
       // Les images sont enregistrées immédiatement avec le reste du formulaire
-      if (saveAll()) render(view);
+      if (await saveAll()) render(view);
     }
 
     ui.$('#img-file', view).addEventListener('change', function (e) {
@@ -363,10 +390,10 @@
     ui.$('#imp', view).addEventListener('click', function () { App.backup.importBackup(function () { render(view); }); });
 
     var test = ui.$('#drive-test', view);
-    if (test) test.addEventListener('click', function () {
-      if (dirty && !saveAll()) return;
+    if (test) test.addEventListener('click', async function () {
       if (!App.drive.isConfigured()) { ui.toast('Renseignez d’abord l’identifiant client OAuth.', 'err'); return; }
       var tp = App.drive.getToken();
+      if (dirty && !(await saveAll())) return;
       test.disabled = true;
       var nowIso = new Date().toISOString().slice(0, 10);
       tp.then(function () { return App.drive.ensureFolder('devis', nowIso); })

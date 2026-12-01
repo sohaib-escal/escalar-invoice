@@ -63,7 +63,7 @@
     String(cl.address || '').split('\n').forEach(function (l) { if (l.trim()) clientLines.push([{ text: l.trim() }]); });
     if (cl.phone) clientLines.push([{ text: 'Tél. : ' + cl.phone }]);
     if (cl.email) clientLines.push([{ text: 'E-mail : ' + cl.email }]);
-    if (cl.ice) clientLines.push([{ text: /^\s*(ICE|IF)\b/i.test(cl.ice) ? cl.ice : 'ICE : ' + cl.ice }]);
+    if (cl.ice) clientLines.push([{ text: /^\s*(ICE|IF|RC)\b/i.test(cl.ice) ? cl.ice : 'ICE : ' + cl.ice }]);
 
     var rows = (doc.lines || []).map(function (line, i) {
       var r = totals.lines[i];

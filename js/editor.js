@@ -112,11 +112,11 @@
 
       // Client
       '<div class="section"><h2>Client</h2>' +
-      '<div class="drop" id="ocr-drop" tabindex="0" role="button" aria-label="Remplir le client depuis une image">' +
-      '<div class="drop-thumb" id="ocr-thumb"></div><div class="drop-text"><b>Remplir depuis une image</b>' +
-      '<span class="muted small">Collez une capture (⌘V), glissez une image ou cliquez pour choisir : carte de visite, en-tête, bon de commande, attestation ICE…</span>' +
+      '<div class="drop" id="ocr-drop" tabindex="0" role="button" aria-label="Remplir le client depuis une image ou un PDF">' +
+      '<div class="drop-thumb" id="ocr-thumb"></div><div class="drop-text"><b>Remplir depuis une image ou un PDF (IA)</b>' +
+      '<span class="muted small">Collez une capture (⌘V), glissez un fichier ou cliquez pour choisir : carte de visite, en-tête, bon de commande, attestation ICE, PDF…</span>' +
       '<span class="small" id="ocr-status">' + (App.extract.isConfigured() ? '' : '<span class="field-msg warn">Clé API Google à renseigner dans <a href="#/parametres">Paramètres</a>.</span>') + '</span></div></div>' +
-      '<input type="file" id="ocr-file" accept="image/*" hidden>' +
+      '<input type="file" id="ocr-file" accept="image/*,application/pdf,.pdf" hidden>' +
       '<div class="grid g2">' +
       input('Client / société', 'client.name', { cls: 'span2', id: 'f-client' }) +
       input('Contact', 'client.contact', { hint: 'optionnel', placeholder: 'Mme / M. …' }) +
@@ -321,24 +321,50 @@
 
   /* ---------------- Actions ---------------- */
 
+  /** Synchronise l'aperçu du prochain numéro avec la base de données sans le consommer. */
+  function syncAutoNumberPreview() {
+    if (!doc || doc.saved || !doc.numberAuto || !App.numbering || !App.numbering.peekAsync) return;
+    var targetDoc = doc;
+    var targetType = doc.type;
+    var targetDate = doc.issueDate;
+    App.numbering.peekAsync(targetType, targetDate).then(function (num) {
+      if (!view || doc !== targetDoc || doc.saved || !doc.numberAuto || doc.type !== targetType || doc.issueDate !== targetDate) return;
+      if (num && num !== doc.number) {
+        doc.number = num;
+        var numEl = ui.$('#f-number', view);
+        if (numEl) numEl.value = num;
+        var titleEl = ui.$('#ed-title', view);
+        if (titleEl) titleEl.textContent = title();
+        updateNumberMsg();
+        refreshSoon();
+      }
+    }).catch(function () {});
+  }
+
   /** Enregistre le document. Le numéro automatique est alloué de façon atomique ici. */
   async function save(opts) {
     opts = opts || {};
     if (!String(doc.number || '').trim()) { ui.toast('Le numéro du document est obligatoire.', 'err'); return false; }
     doc.number = String(doc.number).trim();
+    if (!util.isValidISODate(doc.issueDate)) doc.issueDate = util.todayISO();
 
     var wasSaved = doc.saved;
+    var wasAuto = doc.numberAuto;
     setSaveState('Enregistrement…');
 
     // Attribution atomique anti-doublon si numéro automatique
-    if (!wasSaved && doc.numberAuto) {
-      try {
-        doc.number = await App.numbering.allocateAtomic(doc.type, doc.issueDate);
-      } catch (numErr) {
-        console.warn('Fallback numbering local:', numErr);
+    if (!wasSaved && wasAuto) {
+      doc.number = await App.numbering.allocateAtomic(doc.type, doc.issueDate).catch(function (numErr) {
+        ui.toast(numErr.message || 'Erreur lors de la numérotation.', 'err');
+        return null;
+      });
+      if (!doc.number) {
+        doc.number = App.numbering.peek(doc.type, doc.issueDate);
+        setSaveState();
+        return false;
       }
     } else if (App.numbering.numberExists(doc.number, doc.id)) {
-      if (!doc.saved && doc.numberAuto) {
+      if (!wasSaved && wasAuto) {
         var old = doc.number;
         doc.number = App.numbering.peek(doc.type, doc.issueDate);
         ui.toast('Le numéro ' + old + ' venait d’être utilisé : ce document reçoit le numéro ' + doc.number + '.');
@@ -360,10 +386,25 @@
       App.numbering.commit(doc.type, doc.number);
       await App.store.saveDocAsync(util.clone(doc));
     } catch (e) {
-      doc.saved = wasSaved;
-      setSaveState();
-      ui.toast(e.message, 'err');
-      return false;
+      // Si collision sur le numéro en mode automatique, alloue le suivant et réessaie une fois
+      if (!wasSaved && wasAuto && String(e.message || '').indexOf('existe déjà') !== -1) {
+        try {
+          doc.number = await App.numbering.allocateAtomic(doc.type, doc.issueDate);
+          await App.store.saveDocAsync(util.clone(doc));
+        } catch (e2) {
+          doc.saved = wasSaved;
+          doc.numberAuto = wasAuto;
+          setSaveState();
+          ui.toast(e2.message, 'err');
+          return false;
+        }
+      } else {
+        doc.saved = wasSaved;
+        doc.numberAuto = wasAuto;
+        setSaveState();
+        ui.toast(e.message, 'err');
+        return false;
+      }
     }
 
     dirty = false;
@@ -381,7 +422,7 @@
     if (!opts.silent) ui.toast(title() + ' enregistré.', 'ok');
 
     // Export automatique Google Drive si configuré et session active
-    if (App.drive && App.drive.isConfigured() && App.drive.isConnected()) {
+    if (!opts.skipAutoDrive && App.drive && App.drive.isConfigured() && App.drive.isConnected()) {
       triggerDriveAutoExport(doc);
     }
     return true;
@@ -432,8 +473,8 @@
     }
   }
 
-  /** Validation avant export puis enregistrement automatique. */
-  async function prepareExport() {
+  /** Validation synchrone avant export. */
+  function validateBeforeExport() {
     var totals = App.calc.computeTotals(doc);
     var v = App.documents.validate(doc, totals);
     showAlerts(v);
@@ -443,18 +484,25 @@
       if (!String(doc.client.name || '').trim()) ui.$('#f-client', view).focus();
       return false;
     }
-    return await save({ silent: true });
+    return true;
+  }
+
+  /** Validation avant export puis enregistrement automatique. */
+  async function prepareExport(saveOpts) {
+    if (!validateBeforeExport()) return false;
+    return await save(Object.assign({ silent: true }, saveOpts));
   }
 
   function busy(btn, on, label) {
+    if (!btn) return;
     if (on) { btn._label = btn.textContent; btn.textContent = label; btn.disabled = true; }
-    else { btn.textContent = btn._label; btn.disabled = false; }
+    else if (btn._label !== undefined) { btn.textContent = btn._label; btn.disabled = false; }
   }
 
   async function onDownload(e) {
     var ok = await prepareExport();
     if (!ok) return;
-    var btn = e.currentTarget;
+    var btn = ui.$('#act-pdf', view) || e.currentTarget;
     busy(btn, true, 'Génération…');
     App.pdf.download(doc).then(function (r) { ui.toast('PDF téléchargé : ' + r.fileName, 'ok'); })
       .catch(function (err) { console.error(err); ui.toast('Échec de la génération du PDF : ' + err.message, 'err'); })
@@ -480,10 +528,12 @@
       ui.toast('Google Drive nécessite une connexion https (ex: https://invoice.escalarmedia.ma).', 'err', { duration: 12000 });
       return;
     }
-    var ok = await prepareExport();
+    if (!validateBeforeExport()) return;
+    // Appelé immédiatement dans le clic avant tout `await` pour éviter le blocage de la fenêtre Google
+    var tokenPromise = App.drive.getToken();
+    var ok = await save({ silent: true, skipAutoDrive: true });
     if (!ok) return;
-    var btn = e.currentTarget;
-    var tokenPromise = App.drive.getToken(); // appelé dans le clic : la fenêtre Google n'est pas bloquée
+    var btn = ui.$('#act-drive', view) || e.currentTarget;
     busy(btn, true, 'Envoi vers Drive…');
     var snapshot = util.clone(doc);
     var sem = App.drive.getSemesterName(snapshot.issueDate);
@@ -513,6 +563,7 @@
           doc.number = App.numbering.peek(doc.type, t.value);
           ui.$('#f-number', view).value = doc.number;
           ui.$('#ed-title', view).textContent = title();
+          syncAutoNumberPreview();
         }
       } else if (t.dataset.k) {
         var i = Number(t.closest('.line').dataset.i);
@@ -561,13 +612,12 @@
           l[0].qty = des.qty || '1';
           l[0].taxRate = des.taxRate != null ? Number(des.taxRate) : s.defaults.taxRate;
         } else {
-          l.push({
-            description: des.description || des.title,
-            price: des.price || '',
-            qty: des.qty || '1',
-            discount: '',
-            taxRate: des.taxRate != null ? Number(des.taxRate) : s.defaults.taxRate
-          });
+          var newL = App.documents.newLine(s);
+          newL.description = des.description || des.title;
+          newL.price = des.price || '';
+          newL.qty = des.qty || '1';
+          newL.taxRate = des.taxRate != null ? Number(des.taxRate) : s.defaults.taxRate;
+          l.push(newL);
         }
         renderLines(); markDirty(); refresh();
         ui.toast('Prestation « ' + des.title + ' » ajoutée', 'ok');
@@ -640,6 +690,7 @@
       doc = fresh;
       markDirty();
       render(view);
+      syncAutoNumberPreview();
     });
 
     ui.$('#add-line', view).addEventListener('click', function () {
@@ -690,29 +741,32 @@
   function handleImage(file) {
     if (ocrBusy || !view) return;
     if (!App.extract.isConfigured()) {
-      ui.toast('Ajoutez votre clé API Google (Gemini) dans <a href="#/parametres">Paramètres</a> pour remplir automatiquement depuis une image.', 'err', { html: true });
+      ui.toast('Ajoutez votre clé API Google (Gemini) dans <a href="#/parametres">Paramètres</a> pour remplir automatiquement depuis une image ou un PDF.', 'err', { html: true });
       return;
     }
     ocrBusy = true;
     var drop = ui.$('#ocr-drop', view);
     drop.classList.add('busy');
-    ocrStatus('<span class="muted">Analyse de l\u2019image par Google…</span>');
-    var thumbUrl = URL.createObjectURL(file);
-    ui.$('#ocr-thumb', view).innerHTML = '<img src="' + thumbUrl + '" alt="">';
+    var isPdf = file && (file.type === 'application/pdf' || /\.pdf$/i.test(file.name || ''));
+    ocrStatus('<span class="muted">Analyse du document par Google Gemini…</span>');
+    var thumbUrl = isPdf ? '' : URL.createObjectURL(file);
+    ui.$('#ocr-thumb', view).innerHTML = isPdf
+      ? '<span style="font-size:20px;font-weight:700;color:var(--muted)">PDF</span>'
+      : '<img src="' + thumbUrl + '" alt="">';
     var target = doc;
     App.extract.extractClient(file).then(function (res) {
       if (doc !== target || !view) return; // l'utilisateur a changé de document entre-temps
       var before = util.clone(doc.client);
       var filled = CLIENT_KEYS.filter(function (k) { return res.fields[k]; });
       if (!filled.length) {
-        ocrStatus('<span class="field-msg warn">Aucune coordonnée d\u2019entreprise trouvée dans cette image.</span>');
+        ocrStatus('<span class="field-msg warn">Aucune coordonnée d\u2019entreprise trouvée dans ce document.</span>');
         return;
       }
       filled.forEach(function (k) { doc.client[k] = res.fields[k]; });
       setClientInputs();
       markDirty();
       refresh();
-      ocrStatus('<span class="field-msg" style="color:var(--ok)">Rempli : ' + filled.map(function (k) { return CLIENT_LABELS[k]; }).join(', ') +
+      ocrStatus('<span class="field-msg" style="color:var(--ok)">Rempli (' + esc(res.model) + ') : ' + filled.map(function (k) { return CLIENT_LABELS[k]; }).join(', ') +
         '. Vérifiez les informations.</span> <a href="#" id="ocr-undo">Annuler</a>');
       var undo = ui.$('#ocr-undo', view);
       if (undo) undo.addEventListener('click', function (e) {
@@ -727,7 +781,7 @@
     }).then(function () {
       ocrBusy = false;
       if (view) drop.classList.remove('busy');
-      setTimeout(function () { URL.revokeObjectURL(thumbUrl); }, 60000);
+      if (thumbUrl) setTimeout(function () { URL.revokeObjectURL(thumbUrl); }, 60000);
     });
   }
 
@@ -749,26 +803,31 @@
     });
   }
 
-  /** ⌘V d'une image n'importe où dans l'éditeur (sauf collage de texte dans un champ). */
+  /** ⌘V d'une image ou d'un PDF n'importe où dans l'éditeur (sauf collage de texte dans un champ). */
   document.addEventListener('paste', function (e) {
     if (!view || !document.body.contains(view) || !ui.$('#ocr-drop', view) || document.querySelector('.overlay')) return;
     var items = Array.prototype.slice.call((e.clipboardData && e.clipboardData.items) || []);
-    var imgItem = items.filter(function (i) { return i.kind === 'file' && /^image\//.test(i.type); })[0];
-    if (!imgItem) return;
+    var mediaItem = items.filter(function (i) {
+      return i.kind === 'file' && (/^image\//.test(i.type) || i.type === 'application/pdf');
+    })[0];
+    if (!mediaItem) return;
     var hasText = items.some(function (i) { return i.type === 'text/plain'; });
     var a = document.activeElement;
     var inField = a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA');
     if (hasText && inField) return;
     e.preventDefault();
-    handleImage(imgItem.getAsFile());
+    handleImage(mediaItem.getAsFile());
   });
 
   /* ---------------- Points d'entrée (routeur) ---------------- */
 
   async function openExisting(container, id) {
-    var stored = App.store.getDoc(id);
-    if (!stored) {
+    var stored = null;
+    if (App.auth && App.auth.isAuthenticated()) {
       stored = await App.store.fetchDoc(id);
+    }
+    if (!stored) {
+      stored = App.store.getDoc(id);
     }
     if (!stored) { ui.toast('Document introuvable.', 'err'); location.hash = '#/'; return; }
     doc = util.clone(stored);
@@ -780,6 +839,7 @@
     doc = App.documents.newDoc(type === 'facture' ? 'facture' : 'devis');
     dirty = false;
     render(container);
+    syncAutoNumberPreview();
     ui.$('#f-client', container).focus();
   }
 

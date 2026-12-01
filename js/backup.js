@@ -33,9 +33,14 @@
           { id: 'backup', label: 'Exporter mes données actuelles d’abord', keepOpen: true, onClick: exportBackup },
           { id: 'cancel', label: 'Annuler' },
           { id: 'ok', label: 'Restaurer', cls: 'primary' }
-        ]).then(function (choice) {
+        ]).then(async function (choice) {
           if (choice !== 'ok') return;
-          App.store.importData(data);
+          if (App.auth && App.auth.isAuthenticated() && App.store.importDataToDatabase) {
+            await App.store.importDataToDatabase(data);
+            await App.store.fetchDocs();
+          } else {
+            App.store.importData(data);
+          }
           ui.toast('Sauvegarde restaurée : ' + data.docs.length + ' document(s).', 'ok');
           if (onDone) onDone();
         });

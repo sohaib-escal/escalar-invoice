@@ -110,5 +110,26 @@
     eq('drive origin supported https', App.drive.originSupported(), true);
   }
 
+  // Tests UUID & extraction IA Gemini
+  eq('uid generates valid uuid v4', App.util.isUuid(App.util.uid()), true);
+  eq('isUuid rejects legacy short id', App.util.isUuid('m3abc12xyz'), false);
+
+  if (App.extract) {
+    var parsedThinking = App.extract.parseJsonResponse({
+      candidates: [{
+        content: {
+          parts: [
+            { thought: true, text: 'Let me analyze this business card...' },
+            { text: '```json\n{"name":"ACME SARL","contact":"M. Ali","address":"10 Rue Atlas\\nCasablanca","phone":"0522000000","email":"CONTACT@ACME.MA","ice":"001 234 567 000 089","if_number":"123456","rc":"98765"}\n```' }
+          ]
+        }
+      }]
+    });
+    eq('extract parses json ignoring thought & fences', parsedThinking.name, 'ACME SARL');
+    var cf = App.extract.toClientFields(parsedThinking);
+    eq('extract client fields ice/if/rc', cf.ice, 'ICE : 001234567000089 · IF : 123456 · RC : 98765');
+    eq('extract client fields email lowercase', cf.email, 'contact@acme.ma');
+  }
+
   App.testResults = results;
 })(window.App);

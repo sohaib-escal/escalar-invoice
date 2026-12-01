@@ -187,7 +187,7 @@
 
   async function fetchSettings() {
     var sb = getClient();
-    if (!sb) return getSettings();
+    if (!sb || (App.auth && !App.auth.isAuthenticated())) return getSettings();
 
     try {
       var { data, error } = await sb.from('app_settings').select('*');
@@ -225,27 +225,23 @@
     if (!sb || !App.auth.isAdmin()) return;
 
     try {
+      var now = new Date().toISOString();
       var entries = [
-        { key: 'company', value: settings.company },
-        { key: 'defaults', value: settings.defaults },
-        { key: 'numbering', value: settings.numbering },
-        { key: 'drive', value: settings.drive },
-        { key: 'gemini', value: settings.gemini },
-        { key: 'designations', value: settings.designations },
-        { key: 'quickTexts', value: settings.quickTexts },
-        { key: 'branding', value: { logo: settings.logo, stampImage: settings.stampImage } }
+        { key: 'company', value: settings.company, updated_at: now },
+        { key: 'defaults', value: settings.defaults, updated_at: now },
+        { key: 'numbering', value: settings.numbering, updated_at: now },
+        { key: 'drive', value: settings.drive, updated_at: now },
+        { key: 'gemini', value: settings.gemini, updated_at: now },
+        { key: 'designations', value: settings.designations, updated_at: now },
+        { key: 'quickTexts', value: settings.quickTexts, updated_at: now },
+        { key: 'branding', value: { logo: settings.logo, stampImage: settings.stampImage }, updated_at: now }
       ];
 
-      for (var i = 0; i < entries.length; i++) {
-        await sb.from('app_settings').upsert({
-          key: entries[i].key,
-          value: entries[i].value,
-          updated_at: new Date().toISOString()
-        });
-      }
+      var { error } = await sb.from('app_settings').upsert(entries, { onConflict: 'key' });
+      if (error) throw error;
     } catch (err) {
       console.error('Erreur sauvegarde settings Supabase:', err);
-      throw new Error('Paramètres enregistrés localement, mais échec de synchronisation avec la base de données : ' + err.message);
+      throw new Error('Paramètres enregistrés localement, mais échec de synchronisation avec la base de données : ' + (err.message || err.details || 'erreur inconnue'));
     }
   }
 
@@ -403,7 +399,7 @@
    */
   async function fetchDoc(id) {
     var sb = getClient();
-    if (!sb || !App.auth.isAuthenticated()) {
+    if (!sb || !App.auth.isAuthenticated() || !App.util.isUuid(id)) {
       return getDoc(id);
     }
 
@@ -429,6 +425,18 @@
     }
   }
 
+  function normalizeTaxRate(r) {
+    var n = Number(r);
+    return [20, 14, 10, 7, 0].indexOf(n) !== -1 ? n : 20;
+  }
+
+  function normalizeStatus(type, status) {
+    var allowed = type === 'facture'
+      ? ['brouillon', 'emise', 'payee', 'annulee']
+      : ['brouillon', 'envoye', 'accepte', 'refuse'];
+    return allowed.indexOf(status) !== -1 ? status : 'brouillon';
+  }
+
   /**
    * Enregistrement complet en base de données Supabase
    */
@@ -436,21 +444,28 @@
     var sb = getClient();
     var user = App.auth.getUser();
 
+    var oldId = doc.id;
+    if (!App.util.isUuid(doc.id)) {
+      doc.id = App.util.uid();
+    }
+    if (!App.util.isValidISODate(doc.issueDate)) {
+      doc.issueDate = App.util.todayISO();
+    }
+    doc.status = normalizeStatus(doc.type, doc.status);
     doc.updatedAt = new Date().toISOString();
     if (!doc.createdAt) doc.createdAt = doc.updatedAt;
 
-    // Mise à jour immédiate du cache local pour réactivité instantanée
-    var map = getDocsMap();
-    map[doc.id] = doc;
-    writeLocal(KEYS.docs, map);
-
     if (!sb || !user) {
+      var localMap = getDocsMap();
+      if (oldId && oldId !== doc.id) delete localMap[oldId];
+      localMap[doc.id] = doc;
+      writeLocal(KEYS.docs, localMap);
       return doc;
     }
 
     try {
       // 1. Sauvegarde ou mise à jour du client
-      var clientId = doc.clientId || null;
+      var clientId = (doc.clientId && App.util.isUuid(doc.clientId)) ? doc.clientId : null;
       var clientName = (doc.client && doc.client.name) ? doc.client.name.trim() : '';
 
       if (clientName) {
@@ -465,46 +480,59 @@
         };
 
         if (clientId) {
-          await sb.from('clients').update(clientPayload).eq('id', clientId);
-        } else {
-          // Recherche d'un client existant par ICE ou Nom
+          var { data: updatedClient, error: upClientErr } = await sb
+            .from('clients')
+            .update(clientPayload)
+            .eq('id', clientId)
+            .select('id')
+            .maybeSingle();
+          if (upClientErr) throw upClientErr;
+          if (!updatedClient) clientId = null;
+        }
+
+        if (!clientId) {
+          // Recherche d'un client existant par ICE ou Nom exact (insensible à la casse)
           var existingClientQuery = sb.from('clients').select('id');
           if (clientPayload.ice) {
             existingClientQuery = existingClientQuery.eq('ice', clientPayload.ice);
           } else {
-            existingClientQuery = existingClientQuery.ilike('name', clientName);
+            var escapedName = clientName.replace(/[%_\\]/g, '\\$&');
+            existingClientQuery = existingClientQuery.ilike('name', escapedName);
           }
-          var { data: existingClients } = await existingClientQuery.limit(1);
+          var { data: existingClients, error: findClientErr } = await existingClientQuery.limit(1);
+          if (findClientErr) throw findClientErr;
 
           if (existingClients && existingClients.length > 0) {
             clientId = existingClients[0].id;
-            await sb.from('clients').update(clientPayload).eq('id', clientId);
+            var { error: upFoundErr } = await sb.from('clients').update(clientPayload).eq('id', clientId);
+            if (upFoundErr) throw upFoundErr;
           } else {
             clientPayload.created_by = user.id;
             var { data: newClient, error: clientErr } = await sb.from('clients').insert(clientPayload).select('id').single();
-            if (!clientErr && newClient) {
-              clientId = newClient.id;
-            }
+            if (clientErr) throw clientErr;
+            if (newClient) clientId = newClient.id;
           }
         }
         doc.clientId = clientId;
+      } else {
+        doc.clientId = null;
       }
 
       // 2. Préparation du document
       var docPayload = {
         id: doc.id,
-        type: doc.type,
+        type: doc.type === 'facture' ? 'facture' : 'devis',
         number: String(doc.number).trim(),
-        status: doc.status || 'brouillon',
+        status: doc.status,
         issue_date: doc.issueDate,
-        valid_until: doc.validUntil || null,
-        due_date: doc.dueDate || null,
+        valid_until: App.util.isValidISODate(doc.validUntil) ? doc.validUntil : null,
+        due_date: App.util.isValidISODate(doc.dueDate) ? doc.dueDate : null,
         delivery_time: doc.deliveryTime || '',
         payment_method: doc.paymentMethod || '',
         payment_ref: doc.paymentRef || '',
         payment_terms: doc.paymentTerms || '',
         source_ref: doc.sourceRef || '',
-        client_id: clientId,
+        client_id: doc.clientId,
         subject: doc.subject || '',
         global_discount: doc.globalDiscount || { type: 'percent', value: '' },
         notes_title: doc.notesTitle || 'Notes',
@@ -518,20 +546,28 @@
         updated_at: doc.updatedAt
       };
 
-      // Si création
-      var { data: existingDoc } = await sb.from('documents').select('id, created_by').eq('id', doc.id).maybeSingle();
+      var { data: existingDoc, error: existDocErr } = await sb
+        .from('documents')
+        .select('id, created_by')
+        .eq('id', doc.id)
+        .maybeSingle();
+      if (existDocErr) throw existDocErr;
+
       if (!existingDoc) {
         docPayload.created_by = user.id;
         docPayload.created_at = doc.createdAt;
         var { error: insDocErr } = await sb.from('documents').insert(docPayload);
         if (insDocErr) throw insDocErr;
+        doc.createdBy = user.id;
       } else {
         var { error: upDocErr } = await sb.from('documents').update(docPayload).eq('id', doc.id);
         if (upDocErr) throw upDocErr;
       }
 
       // 3. Sauvegarde des lignes (remplacement complet)
-      await sb.from('document_lines').delete().eq('document_id', doc.id);
+      var { error: delLinesErr } = await sb.from('document_lines').delete().eq('document_id', doc.id);
+      if (delLinesErr) throw delLinesErr;
+
       var linesToInsert = (doc.lines || []).map(function (l, idx) {
         return {
           document_id: doc.id,
@@ -540,27 +576,38 @@
           qty: String(l.qty || ''),
           price: String(l.price || ''),
           discount: String(l.discount || ''),
-          tax_rate: Number(l.taxRate != null ? l.taxRate : 20)
+          tax_rate: normalizeTaxRate(l.taxRate)
         };
       });
 
       if (linesToInsert.length > 0) {
         var { error: linesErr } = await sb.from('document_lines').insert(linesToInsert);
-        if (linesErr) console.warn('Erreur insertion document_lines:', linesErr);
+        if (linesErr) throw linesErr;
       }
 
-      // Trace audit
+      // 4. Mise à jour du cache local uniquement après succès en base de données
+      var map = getDocsMap();
+      if (oldId && oldId !== doc.id) delete map[oldId];
+      map[doc.id] = doc;
+      writeLocal(KEYS.docs, map);
+
+      // Trace audit (non bloquante)
       sb.from('audit_log').insert({
         user_id: user.id,
         action: existingDoc ? 'document_updated' : 'document_created',
         entity_type: 'document',
         entity_id: doc.id,
         details: { number: doc.number, type: doc.type, client: clientName }
-      }).then(null, function () {});
+      }).then(function (res) {
+        if (res && res.error) console.warn('Audit log avertissement:', res.error);
+      });
 
     } catch (err) {
       console.error('Erreur persistence Supabase saveDoc:', err);
-      throw new Error('Erreur base de données : ' + (err.message || 'Impossible d’enregistrer le document'));
+      if (err && (err.code === '23505' || String(err.message || '').indexOf('documents_number_key') !== -1)) {
+        throw new Error('Le numéro « ' + doc.number + ' » existe déjà dans la base de données.');
+      }
+      throw new Error('Erreur base de données : ' + (err.message || err.details || 'Impossible d’enregistrer le document'));
     }
 
     return doc;
@@ -586,12 +633,10 @@
   async function deleteDocAsync(id) {
     var map = getDocsMap();
     var doc = map[id];
-    delete map[id];
-    writeLocal(KEYS.docs, map);
 
     var sb = getClient();
     var user = App.auth.getUser();
-    if (sb && user) {
+    if (sb && user && App.util.isUuid(id)) {
       var { error } = await sb.from('documents').delete().eq('id', id);
       if (error) throw error;
 
@@ -602,9 +647,14 @@
           entity_type: 'document',
           entity_id: id,
           details: { number: doc.number, type: doc.type }
-        }).then(null, function () {});
+        }).then(function (res) {
+          if (res && res.error) console.warn('Audit log avertissement:', res.error);
+        });
       }
     }
+
+    delete map[id];
+    writeLocal(KEYS.docs, map);
   }
 
   function deleteDoc(id) {
@@ -627,6 +677,26 @@
 
   function saveCounters(c) {
     writeLocal(KEYS.counters, c);
+  }
+
+  async function fetchCounters() {
+    var sb = getClient();
+    if (!sb || !App.auth.isAuthenticated()) return getCounters();
+    try {
+      var { data, error } = await sb.from('numbering_counters').select('counter_key, last_used');
+      if (error) throw error;
+      if (data) {
+        var counters = getCounters();
+        data.forEach(function (row) {
+          counters[row.counter_key] = Math.max(counters[row.counter_key] || 0, Number(row.last_used) || 0);
+        });
+        saveCounters(counters);
+        return counters;
+      }
+    } catch (e) {
+      console.warn('Lecture numbering_counters échouée:', e);
+    }
+    return getCounters();
   }
 
   /* ---- Export & Import de sauvegarde ---- */
@@ -717,6 +787,7 @@
     deleteDocAsync: deleteDocAsync,
     getCounters: getCounters,
     saveCounters: saveCounters,
+    fetchCounters: fetchCounters,
     exportData: exportData,
     validateBackup: validateBackup,
     importData: importData,

@@ -103,16 +103,27 @@
           p_type: type,
           p_issue_date: isoDate
         });
-        if (!error && data) {
-          commit(type, data);
+        if (error) throw error;
+        if (data) {
+          // Met à jour uniquement le cache local (le serveur a déjà incrémenté de façon atomique)
+          var parsed = parse(type, data);
+          if (parsed) {
+            var counters = App.store.getCounters();
+            var key = counterKey(type, parsed.isoDate);
+            if ((counters[key] || 0) < parsed.seq) {
+              counters[key] = parsed.seq;
+              App.store.saveCounters(counters);
+            }
+          }
           return data;
         }
       } catch (e) {
         console.error('Erreur allocate_number RPC:', e);
+        throw e;
       }
     }
 
-    // Fallback local si non connecté ou en mode déconnecté
+    // Fallback local uniquement si non connecté / hors ligne
     var num = peek(type, isoDate);
     commit(type, num);
     return num;
@@ -134,7 +145,9 @@
           counter_key: key,
           last_used: parsed.seq,
           updated_at: new Date().toISOString()
-        }).then(null, function () {});
+        }, { onConflict: 'counter_key' }).then(function (res) {
+          if (res && res.error) console.warn('Sync compteur échouée:', res.error);
+        });
       }
     }
   }
@@ -152,7 +165,26 @@
         counter_key: key,
         last_used: counters[key],
         updated_at: new Date().toISOString()
-      }).then(null, function () {});
+      }, { onConflict: 'counter_key' }).then(function (res) {
+        if (res && res.error) console.warn('Sync compteur admin échouée:', res.error);
+      });
+    }
+  }
+
+  async function setNextAsync(type, isoDate, nextSeq) {
+    var counters = App.store.getCounters();
+    var key = counterKey(type, isoDate);
+    counters[key] = Math.max(0, Math.floor(nextSeq) - 1);
+    App.store.saveCounters(counters);
+
+    var sb = App.supabaseClient ? App.supabaseClient.getClient() : null;
+    if (sb && App.auth && App.auth.isAdmin()) {
+      var { error } = await sb.from('numbering_counters').upsert({
+        counter_key: key,
+        last_used: counters[key],
+        updated_at: new Date().toISOString()
+      }, { onConflict: 'counter_key' });
+      if (error) throw error;
     }
   }
 
@@ -166,6 +198,7 @@
     commit: commit,
     lastUsed: lastUsed,
     setNext: setNext,
+    setNextAsync: setNextAsync,
     numberExists: numberExists
   };
 })(typeof window !== 'undefined' ? (window.App = window.App || {}) : (typeof global !== 'undefined' ? (global.window = global.window || {}, global.window.App = global.window.App || {}) : {}));

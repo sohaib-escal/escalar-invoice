@@ -113,6 +113,7 @@
       '<div class="btn-row">' +
       '<a class="btn primary sm" href="#/nouveau/devis">+ Nouveau devis</a>' +
       '<a class="btn primary sm" href="#/nouveau/facture">+ Nouvelle facture</a>' +
+      '<button type="button" class="btn sm" id="adm-refresh">↻ Actualiser</button>' +
       '<a class="btn sm ghost" href="#/parametres">⚙️ Paramètres</a>' +
       '</div>' +
       '</div>' +
@@ -120,12 +121,27 @@
       // Onglets
       '<div class="admin-tabs-bar">' +
       '<button class="admin-tab-btn' + (currentTab === 'overview' ? ' active' : '') + '" data-tab="overview">📊 Vue d’ensemble &amp; Documents</button>' +
-      '<button class="admin-tab-btn' + (currentTab === 'users' ? ' active' : '') + '" data-tab="users">👥 Équipe &amp; Utilisateurs (' + (allUsers.length || 1) + ')</button>' +
+      '<button class="admin-tab-btn' + (currentTab === 'users' ? ' active' : '') + '" data-tab="users">👥 Équipe &amp; Utilisateurs (<span id="admin-users-count">' + (allUsers.length || 0) + '</span>)</button>' +
       '<button class="admin-tab-btn' + (currentTab === 'audit' ? ' active' : '') + '" data-tab="audit">📜 Journal d’activité</button>' +
       '</div>' +
 
-      '<div id="admin-tab-content" style="margin-top:18px"></div>' +
+      '<div id="admin-tab-content" style="margin-top:18px"><div class="empty muted">Chargement…</div></div>' +
       '</div>';
+
+    var refreshBtn = ui.$('#adm-refresh', view);
+    if (refreshBtn) {
+      refreshBtn.addEventListener('click', function () {
+        refreshBtn.disabled = true;
+        loadAdminData().then(function () {
+          var uc = ui.$('#admin-users-count', view);
+          if (uc) uc.textContent = allUsers.length;
+          renderCurrentTab(ui.$('#admin-tab-content', view));
+          ui.toast('Données actualisées.', 'ok');
+        }).finally(function () {
+          refreshBtn.disabled = false;
+        });
+      });
+    }
 
     // Événements d'onglets
     ui.$$('.admin-tab-btn', view).forEach(function (btn) {
@@ -139,6 +155,8 @@
     });
 
     loadAdminData().then(function () {
+      var uc = ui.$('#admin-users-count', view);
+      if (uc) uc.textContent = allUsers.length;
       renderCurrentTab(ui.$('#admin-tab-content', view));
     });
   }
@@ -366,7 +384,7 @@
             await App.store.deleteDocAsync(id);
             allDocs = allDocs.filter(function (x) { return x.id !== id; });
             ui.toast('Document ' + doc.number + ' supprimé définitivement.', 'ok');
-            updateDocList();
+            renderOverviewTab(container);
           } catch (err) {
             ui.toast('Erreur suppression : ' + err.message, 'err');
           }

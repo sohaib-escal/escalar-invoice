@@ -8,6 +8,31 @@
   var PROFILE_CACHE_KEY = 'ef.profile.cache.v2';
   var currentProfile = null;
   var authListeners = [];
+  var authSubscriptionBound = false;
+
+  async function syncRemoteState() {
+    if (!App.store) return;
+    var tasks = [];
+    if (typeof App.store.fetchSettings === 'function') tasks.push(App.store.fetchSettings());
+    if (typeof App.store.fetchCounters === 'function') tasks.push(App.store.fetchCounters());
+    try {
+      await Promise.all(tasks);
+    } catch (e) {
+      console.warn('Synchronisation initiale avertissement:', e);
+    }
+  }
+
+  function ensureAuthListener(sb) {
+    if (authSubscriptionBound || !sb || !sb.auth || typeof sb.auth.onAuthStateChange !== 'function') return;
+    authSubscriptionBound = true;
+    sb.auth.onAuthStateChange(function (event) {
+      if (event === 'SIGNED_OUT') {
+        setProfile(null);
+        notifyAuthStateChange();
+        if (App.router && App.router.route) App.router.route();
+      }
+    });
+  }
 
   function getClient() {
     return App.supabaseClient ? App.supabaseClient.getClient() : null;
@@ -158,6 +183,8 @@
       throw new Error('Ce compte utilisateur a été désactivé par l’administrateur.');
     }
 
+    ensureAuthListener(sb);
+    await syncRemoteState();
     notifyAuthStateChange();
     return profile;
   }
@@ -209,6 +236,8 @@
       return null;
     }
 
+    ensureAuthListener(sb);
+
     try {
       var { data: { session }, error } = await sb.auth.getSession();
       if (error || !session || !session.user) {
@@ -217,11 +246,17 @@
       }
 
       var profile = await fetchProfile(session.user.id, session.user.email);
-      if (profile && !profile.is_active) {
+      if (!profile) {
+        setProfile(null);
+        return null;
+      }
+      if (!profile.is_active) {
         await sb.auth.signOut();
         setProfile(null);
         return null;
       }
+
+      await syncRemoteState();
       return profile;
     } catch (e) {
       console.warn('Erreur vérification session:', e);

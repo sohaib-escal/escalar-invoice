@@ -49,10 +49,11 @@
         badge.className = 'auth-role-badge';
         topbar.appendChild(badge);
       }
-      var displayName = user ? (user.full_name || user.email.split('@')[0]) : '';
+      var displayName = App.util.escapeHtml(user ? (user.full_name || user.email.split('@')[0]) : '');
+      var userEmail = App.util.escapeHtml(user ? user.email : '');
       badge.innerHTML =
         '<div class="topbar-user-info">' +
-        '<span class="topbar-user-name" title="' + (user ? user.email : '') + '">' + displayName + '</span>' +
+        '<span class="topbar-user-name" title="' + userEmail + '">' + displayName + '</span>' +
         '<span class="badge ' + (isAdmin ? 'badge-admin' : 'badge-guest') + '">' +
         (isAdmin ? '🔑 Super Admin' : '👤 Membre') + '</span>' +
         '</div>' +
