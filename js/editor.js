@@ -382,15 +382,16 @@
       doc.createdBy = currentUser.id;
     }
 
+    var savedDoc = null;
     try {
       App.numbering.commit(doc.type, doc.number);
-      await App.store.saveDocAsync(util.clone(doc));
+      savedDoc = await App.store.saveDocAsync(util.clone(doc));
     } catch (e) {
       // Si collision sur le numéro en mode automatique, alloue le suivant et réessaie une fois
       if (!wasSaved && wasAuto && String(e.message || '').indexOf('existe déjà') !== -1) {
         try {
           doc.number = await App.numbering.allocateAtomic(doc.type, doc.issueDate);
-          await App.store.saveDocAsync(util.clone(doc));
+          savedDoc = await App.store.saveDocAsync(util.clone(doc));
         } catch (e2) {
           doc.saved = wasSaved;
           doc.numberAuto = wasAuto;
@@ -405,6 +406,14 @@
         ui.toast(e.message, 'err');
         return false;
       }
+    }
+
+    if (savedDoc) {
+      if (savedDoc.id) doc.id = savedDoc.id;
+      if (savedDoc.clientId !== undefined) doc.clientId = savedDoc.clientId;
+      if (savedDoc.createdBy) doc.createdBy = savedDoc.createdBy;
+      if (savedDoc.createdAt) doc.createdAt = savedDoc.createdAt;
+      if (savedDoc.updatedAt) doc.updatedAt = savedDoc.updatedAt;
     }
 
     dirty = false;
