@@ -184,6 +184,7 @@
     }
 
     ensureAuthListener(sb);
+    if (App.store && App.store.clearLocalCache) App.store.clearLocalCache();
     await syncRemoteState();
     notifyAuthStateChange();
     return profile;
@@ -220,6 +221,8 @@
       try { await sb.auth.signOut(); } catch (e) {}
     }
     setProfile(null);
+    if (App.store && App.store.clearLocalCache) App.store.clearLocalCache();
+    if (App.drive && App.drive.disconnect) App.drive.disconnect();
     notifyAuthStateChange();
     if (App.router && App.router.route) {
       App.router.route();

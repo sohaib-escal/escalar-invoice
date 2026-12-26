@@ -768,10 +768,24 @@
     }
   }
 
+  function clearLocalCache() {
+    memoryDocsMap = null;
+    memorySettings = null;
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.removeItem(KEYS.docs);
+        localStorage.removeItem(KEYS.settings);
+        localStorage.removeItem(KEYS.counters);
+        localStorage.removeItem('ef.prefs.v1');
+      } catch (e) {}
+    }
+  }
+
   App.store = {
     defaultSettings: defaultSettings,
     defaultDesignations: defaultDesignations,
     defaultQuickTexts: defaultQuickTexts,
+    clearLocalCache: clearLocalCache,
     getSettings: getSettings,
     fetchSettings: fetchSettings,
     saveSettings: saveSettings,

@@ -342,99 +342,111 @@
   }
 
   /** Enregistre le document. Le numéro automatique est alloué de façon atomique ici. */
+  var isSaving = false;
   async function save(opts) {
     opts = opts || {};
+    if (isSaving) return false;
     if (!String(doc.number || '').trim()) { ui.toast('Le numéro du document est obligatoire.', 'err'); return false; }
     doc.number = String(doc.number).trim();
     if (!util.isValidISODate(doc.issueDate)) doc.issueDate = util.todayISO();
+
+    isSaving = true;
+    var saveBtn = view ? ui.$('#act-save', view) : null;
+    if (saveBtn) saveBtn.disabled = true;
 
     var wasSaved = doc.saved;
     var wasAuto = doc.numberAuto;
     setSaveState('Enregistrement…');
 
-    // Attribution atomique anti-doublon si numéro automatique
-    if (!wasSaved && wasAuto) {
-      doc.number = await App.numbering.allocateAtomic(doc.type, doc.issueDate).catch(function (numErr) {
-        ui.toast(numErr.message || 'Erreur lors de la numérotation.', 'err');
-        return null;
-      });
-      if (!doc.number) {
-        doc.number = App.numbering.peek(doc.type, doc.issueDate);
-        setSaveState();
-        return false;
-      }
-    } else if (App.numbering.numberExists(doc.number, doc.id)) {
-      if (!wasSaved && wasAuto) {
-        var old = doc.number;
-        doc.number = App.numbering.peek(doc.type, doc.issueDate);
-        ui.toast('Le numéro ' + old + ' venait d’être utilisé : ce document reçoit le numéro ' + doc.number + '.');
-      } else if (!window.confirm('Le numéro ' + doc.number + ' est déjà utilisé par un autre document.\nEnregistrer quand même avec ce numéro ?')) {
-        setSaveState();
-        return false;
-      }
-    }
-
-    doc.saved = true;
-    doc.numberAuto = false;
-
-    var currentUser = App.auth.getUser();
-    if (currentUser && !doc.createdBy) {
-      doc.createdBy = currentUser.id;
-    }
-
-    var savedDoc = null;
     try {
-      App.numbering.commit(doc.type, doc.number);
-      savedDoc = await App.store.saveDocAsync(util.clone(doc));
-    } catch (e) {
-      // Si collision sur le numéro en mode automatique, alloue le suivant et réessaie une fois
-      if (!wasSaved && wasAuto && String(e.message || '').indexOf('existe déjà') !== -1) {
-        try {
-          doc.number = await App.numbering.allocateAtomic(doc.type, doc.issueDate);
-          savedDoc = await App.store.saveDocAsync(util.clone(doc));
-        } catch (e2) {
+      // Attribution atomique anti-doublon si numéro automatique
+      if (!wasSaved && wasAuto) {
+        doc.number = await App.numbering.allocateAtomic(doc.type, doc.issueDate).catch(function (numErr) {
+          ui.toast(numErr.message || 'Erreur lors de la numérotation.', 'err');
+          return null;
+        });
+        if (!doc.number) {
+          doc.number = App.numbering.peek(doc.type, doc.issueDate);
+          setSaveState();
+          return false;
+        }
+      } else if (App.numbering.numberExists(doc.number, doc.id)) {
+        if (!wasSaved && wasAuto) {
+          var old = doc.number;
+          doc.number = App.numbering.peek(doc.type, doc.issueDate);
+          ui.toast('Le numéro ' + old + ' venait d’être utilisé : ce document reçoit le numéro ' + doc.number + '.');
+        } else if (!window.confirm('Le numéro ' + doc.number + ' est déjà utilisé par un autre document.\nEnregistrer quand même avec ce numéro ?')) {
+          setSaveState();
+          return false;
+        }
+      }
+
+      doc.saved = true;
+      doc.numberAuto = false;
+
+      var currentUser = App.auth.getUser();
+      if (currentUser && !doc.createdBy) {
+        doc.createdBy = currentUser.id;
+      }
+
+      var savedDoc = null;
+      try {
+        App.numbering.commit(doc.type, doc.number);
+        savedDoc = await App.store.saveDocAsync(util.clone(doc));
+      } catch (e) {
+        // Si collision sur le numéro en mode automatique, alloue le suivant et réessaie une fois
+        if (!wasSaved && wasAuto && String(e.message || '').indexOf('existe déjà') !== -1) {
+          try {
+            doc.number = await App.numbering.allocateAtomic(doc.type, doc.issueDate);
+            savedDoc = await App.store.saveDocAsync(util.clone(doc));
+          } catch (e2) {
+            doc.saved = wasSaved;
+            doc.numberAuto = wasAuto;
+            setSaveState();
+            ui.toast(e2.message, 'err');
+            return false;
+          }
+        } else {
           doc.saved = wasSaved;
           doc.numberAuto = wasAuto;
           setSaveState();
-          ui.toast(e2.message, 'err');
+          ui.toast(e.message, 'err');
           return false;
         }
-      } else {
-        doc.saved = wasSaved;
-        doc.numberAuto = wasAuto;
-        setSaveState();
-        ui.toast(e.message, 'err');
-        return false;
       }
-    }
 
-    if (savedDoc) {
-      if (savedDoc.id) doc.id = savedDoc.id;
-      if (savedDoc.clientId !== undefined) doc.clientId = savedDoc.clientId;
-      if (savedDoc.createdBy) doc.createdBy = savedDoc.createdBy;
-      if (savedDoc.createdAt) doc.createdAt = savedDoc.createdAt;
-      if (savedDoc.updatedAt) doc.updatedAt = savedDoc.updatedAt;
-    }
+      if (savedDoc) {
+        if (savedDoc.id) doc.id = savedDoc.id;
+        if (savedDoc.clientId !== undefined) doc.clientId = savedDoc.clientId;
+        if (savedDoc.createdBy) doc.createdBy = savedDoc.createdBy;
+        if (savedDoc.createdAt) doc.createdAt = savedDoc.createdAt;
+        if (savedDoc.updatedAt) doc.updatedAt = savedDoc.updatedAt;
+      }
 
-    dirty = false;
-    draft = null;
-    if (!wasSaved) {
-      history.replaceState(null, '', '#/doc/' + doc.id);
-      App.router.sync();
-      render(view); // verrouille le type, met à jour le numéro
-    } else {
-      ui.$('#ed-title', view).textContent = title();
-      updateNumberMsg();
-    }
-    var t = new Date();
-    setSaveState('Enregistré à ' + String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0'));
-    if (!opts.silent) ui.toast(title() + ' enregistré.', 'ok');
+      dirty = false;
+      draft = null;
+      if (!wasSaved) {
+        history.replaceState(null, '', '#/doc/' + doc.id);
+        App.router.sync();
+        render(view); // verrouille le type, met à jour le numéro
+      } else {
+        ui.$('#ed-title', view).textContent = title();
+        updateNumberMsg();
+      }
+      var t = new Date();
+      setSaveState('Enregistré à ' + String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0'));
+      if (!opts.silent) ui.toast(title() + ' enregistré.', 'ok');
 
-    // Export automatique Google Drive si configuré et session active
-    if (!opts.skipAutoDrive && App.drive && App.drive.isConfigured() && App.drive.isConnected()) {
-      triggerDriveAutoExport(doc);
+      // Export automatique Google Drive si configuré et session active
+      if (!opts.skipAutoDrive && App.drive && App.drive.isConfigured() && App.drive.isConnected()) {
+        triggerDriveAutoExport(doc);
+      }
+      return true;
+    } finally {
+      isSaving = false;
+      var curBtn = view ? ui.$('#act-save', view) : null;
+      if (curBtn) curBtn.disabled = false;
     }
-    return true;
   }
 
   var autoSyncing = false;
@@ -450,7 +462,9 @@
         link: file.webViewLink || '',
         uploadedAt: new Date().toISOString()
       };
-      doc.drive = info;
+      if (doc && doc.id === snapshot.id) {
+        doc.drive = info;
+      }
       var stored = App.store.getDoc(snapshot.id);
       if (stored) {
         stored.drive = info;
@@ -831,6 +845,8 @@
   /* ---------------- Points d'entrée (routeur) ---------------- */
 
   async function openExisting(container, id) {
+    container.innerHTML = '<div class="empty muted">Chargement du document…</div>';
+    var expectedHash = '#/doc/' + encodeURIComponent(id);
     var stored = null;
     if (App.auth && App.auth.isAuthenticated()) {
       stored = await App.store.fetchDoc(id);
@@ -838,6 +854,7 @@
     if (!stored) {
       stored = App.store.getDoc(id);
     }
+    if (location.hash !== expectedHash && decodeURIComponent((location.hash || '').replace(/^#\/doc\//, '')) !== id) return;
     if (!stored) { ui.toast('Document introuvable.', 'err'); location.hash = '#/'; return; }
     doc = util.clone(stored);
     dirty = false;

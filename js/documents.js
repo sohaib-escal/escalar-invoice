@@ -91,6 +91,9 @@
     copy.drive = null;
     delete copy.createdAt;
     delete copy.updatedAt;
+    delete copy.createdBy;
+    delete copy.updatedBy;
+    delete copy.creator;
     copy.lines.forEach(function (l) { l.id = util.uid(); });
     if (type === 'facture') {
       if (doc.type === 'devis') {

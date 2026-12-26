@@ -129,7 +129,9 @@
     // Chargement initial rapide depuis le cache, puis rafraîchissement depuis Supabase
     update();
     App.store.fetchDocs().then(function () {
-      update();
+      if (document.body.contains(view) && (location.hash === '' || location.hash === '#/')) {
+        update();
+      }
     });
   }
 

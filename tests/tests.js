@@ -110,9 +110,16 @@
     eq('drive origin supported https', App.drive.originSupported(), true);
   }
 
-  // Tests UUID & extraction IA Gemini
+  // Tests UUID & duplication & extraction IA Gemini
   eq('uid generates valid uuid v4', App.util.isUuid(App.util.uid()), true);
   eq('isUuid rejects legacy short id', App.util.isUuid('m3abc12xyz'), false);
+  var dupSrc = App.documents.newDoc('devis');
+  dupSrc.createdBy = '00000000-0000-4000-8000-000000000001';
+  dupSrc.updatedBy = '00000000-0000-4000-8000-000000000001';
+  dupSrc.creator = { id: dupSrc.createdBy, email: 'a@b.ma', fullName: 'Test' };
+  var dupCopy = App.documents.duplicate(dupSrc, 'facture');
+  eq('duplicate assigns new uuid', App.util.isUuid(dupCopy.id) && dupCopy.id !== dupSrc.id, true);
+  eq('duplicate clears creator metadata', dupCopy.createdBy === undefined && dupCopy.updatedBy === undefined && dupCopy.creator === undefined, true);
 
   if (App.extract) {
     var parsedThinking = App.extract.parseJsonResponse({

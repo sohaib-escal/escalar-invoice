@@ -155,6 +155,7 @@
     });
 
     loadAdminData().then(function () {
+      if (!document.body.contains(view) || location.hash !== '#/admin') return;
       var uc = ui.$('#admin-users-count', view);
       if (uc) uc.textContent = allUsers.length;
       renderCurrentTab(ui.$('#admin-tab-content', view));
@@ -364,7 +365,7 @@
       var btn = e.target.closest('button[data-act]');
       if (!btn) return;
       var id = btn.closest('tr').dataset.id;
-      var doc = App.store.getDoc(id);
+      var doc = allDocs.find(function (x) { return x.id === id; }) || App.store.getDoc(id);
       if (!doc) return;
 
       if (btn.dataset.act === 'dup') {

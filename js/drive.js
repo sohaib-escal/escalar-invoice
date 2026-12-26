@@ -211,7 +211,7 @@
     if (!id) return Promise.resolve(false);
     return api(API + '/files/' + encodeURIComponent(id) + '?fields=id,trashed,mimeType')
       .then(function (f) { return f && !f.trashed && f.mimeType === FOLDER_MIME; })
-      .catch(function (e) { if (e.code === 'notfound') return false; throw e; });
+      .catch(function (e) { if (e.code === 'notfound' || e.code === 'forbidden') return false; throw e; });
   }
 
   function findOrCreateFolder(name, parentId) {
@@ -259,7 +259,8 @@
       var fresh = App.store.getSettings();
       fresh.drive = fresh.drive || {};
       fresh.drive.rootFolderId = id;
-      App.store.saveSettings(fresh);
+      var p = App.store.saveSettings(fresh);
+      if (p && p.catch) p.catch(function () {});
     } catch (e) {}
   }
 
